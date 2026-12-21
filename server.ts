@@ -2,6 +2,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'path';
 import fs from 'fs';
+import { GoogleGenAI } from '@google/genai';
 const { SlateDesignStudioService } = require('./server/slate-design-studio-service.js');
 
 const app = express();
@@ -182,7 +183,132 @@ const fileBridge = new MockFileBridge();
 const fileIndex = new MockFileIndex();
 const studioService = new SlateDesignStudioService({ projectManager, fileBridge, fileIndex });
 
+// Optional Gemini client (server-side only; zero UI key inputs)
+const getGeminiClient = () => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || !apiKey.trim()) return null;
+  return new GoogleGenAI({
+    apiKey: apiKey.trim(),
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+  });
+};
+
 // API Routes
+app.get('/api/ai/status', (req, res) => {
+  const configured = Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim());
+  res.json({
+    ok: true,
+    configured,
+    model: 'gemini-helium',
+    mode: configured ? 'gemini' : 'local'
+  });
+});
+
+app.post('/api/ai/chat', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      error: 'Gemini API key is not configured on the server.'
+    });
+  }
+  const { message, history, contextChunks, systemInstruction } = req.body || {};
+  if (typeof message !== 'string' || !message.trim()) {
+    return res.status(400).json({ ok: false, error: 'Message is required.' });
+  }
+  const started = Date.now();
+  try {
+    const contextText = Array.isArray(contextChunks) && contextChunks.length
+      ? '\n\nRelevant user workspace excerpts (cite source names when used):\n' +
+        contextChunks.slice(0, 8).map((c: any, i: number) =>
+          `[${i + 1}] ${String(c.sourceName || 'Source')}: ${String(c.text || '').slice(0, 700)}`
+        ).join('\n')
+      : '';
+    const histText = Array.isArray(history) && history.length
+      ? history.slice(-8).map((m: any) =>
+          `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${String(m.text || '').slice(0, 600)}`
+        ).join('\n') + '\n'
+      : '';
+    const input = `${histText}User: ${message.trim()}${contextText}`;
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input,
+      system_instruction: typeof systemInstruction === 'string' && systemInstruction.trim()
+        ? systemInstruction.trim()
+        : 'You are StudioFlow AI, a concise design and workflow assistant. Ground answers strictly in the provided workspace excerpts when present and never invent fake projects, people, or metrics.',
+      store: false
+    });
+    const text = (interaction.output_text || '').trim();
+    res.json({
+      ok: true,
+      mode: 'gemini',
+      model: 'gemini-helium',
+      text,
+      durationMs: Date.now() - started
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      ok: false,
+      error: err?.message || 'Gemini API request failed.',
+      durationMs: Date.now() - started
+    });
+  }
+});
+
+app.post('/api/ai/suggest', async (req, res) => {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      ok: false,
+      configured: false,
+      error: 'Gemini API key is not configured on the server.'
+    });
+  }
+  const { title, problem, audience, goal, constraints, nextStep, kind } = req.body || {};
+  const started = Date.now();
+  try {
+    const promptText = kind === 'workflow'
+      ? `Convert this structured design idea into 4 to 6 concrete workflow steps.\nTitle: ${title || ''}\nProblem: ${problem || ''}\nAudience: ${audience || ''}\nGoal: ${goal || ''}\nConstraints: ${constraints || ''}\nNext step: ${nextStep || ''}`
+      : `Suggest 3 to 5 specific, actionable improvements to strengthen this design idea.\nTitle: ${title || ''}\nProblem: ${problem || ''}\nAudience: ${audience || ''}\nGoal: ${goal || ''}\nConstraints: ${constraints || ''}\nNext step: ${nextStep || ''}`;
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: promptText,
+      system_instruction: 'Return concise, practical creative-operations suggestions grounded strictly in the input. No fabricated numbers or fake personas.',
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            items: {
+              type: 'array',
+              items: { type: 'string' }
+            }
+          },
+          required: ['items']
+        }
+      }
+    });
+    const parsed = JSON.parse((interaction.output_text || '{"items":[]}').trim());
+    const items = Array.isArray(parsed.items) ? parsed.items.map((x: any) => String(x).trim()).filter(Boolean) : [];
+    res.json({
+      ok: true,
+      mode: 'gemini',
+      model: 'gemini-helium',
+      items,
+      durationMs: Date.now() - started
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      ok: false,
+      error: err?.message || 'Gemini suggestion request failed.',
+      durationMs: Date.now() - started
+    });
+  }
+});
+
 app.get('/api/design-studio/projects', (req, res) => {
   try {
     res.json({ ok: true, projects: studioService.listProjects() });
@@ -336,6 +462,14 @@ app.get('/apps/slate-design-studio/floor-plan.html', (req, res) => {
 app.get('/apps/slate-design-studio/thumbnail.html', (req, res) => {
   res.sendFile(path.join(process.cwd(), 'update 2/10-6-2026/arctic_axis_creative_engine.html'));
 });
+
+app.get(['/apps/studioflow', '/apps/studioflow/'], (req, res) => {
+  res.sendFile(path.join(process.cwd(), 'index.html'));
+});
+
+// Local Three.js ESM vendor assets (zero external CDN requests)
+app.use('/vendor/three/addons', express.static(path.join(process.cwd(), 'node_modules/three/examples/jsm')));
+app.use('/vendor/three', express.static(path.join(process.cwd(), 'node_modules/three/build')));
 
 // General static serving
 app.use(express.static(process.cwd()));
