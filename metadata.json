@@ -1,0 +1,7 @@
+{
+  "name": "StudioFlow Design Workspace",
+  "description": "Professional design workspace and creative engine combining CAD, 3D modeling, video editing, and AI-powered image generation.",
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
